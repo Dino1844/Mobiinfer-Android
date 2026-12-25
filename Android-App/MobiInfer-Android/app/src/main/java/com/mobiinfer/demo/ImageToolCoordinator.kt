@@ -107,8 +107,11 @@ internal class ImageToolCoordinator(
         activeWork === work && currentConversationId() == work.conversationId &&
             currentConversationLoadToken() == work.loadToken
 
+    private fun isHostAlive(): Boolean =
+        !hostDestroyed && !hostDetached && !activity.isFinishing && !activity.isDestroyed
+
     private fun isHostDetached(): Boolean =
-        hostDetached || hostDestroyed || activity.isFinishing || activity.isDestroyed || activity.isChangingConfigurations
+        !isHostAlive() || activity.isChangingConfigurations
 
     private fun canUpdateUi(work: ImageWork): Boolean = owns(work) && !isHostDetached()
 
@@ -224,6 +227,7 @@ internal class ImageToolCoordinator(
         requestOverride: ImageRequest? = null,
         model: ModelInfo = requestOverride?.model ?: LlamaEngine.getSelectedModel(activity.applicationContext)
     ) {
+        if (!isHostAlive()) return
         val ctx = activity.applicationContext
         if (!LlamaEngine.modelsExist(ctx, model)) {
             onBeginModelFlow(prompt, requestOverride)
@@ -395,7 +399,7 @@ internal class ImageToolCoordinator(
         },
         context = activity.applicationContext,
         scope = activity.lifecycleScope,
-        isHostActive = { isCurrent() && !activity.isChangingConfigurations },
+        isHostActive = { isCurrent() && !isHostDetached() },
         runOnUi = { block -> activity.runOnUiThread(block) },
         imageEngineProvider = { imageStackCoordinator.imageEngine },
         isMessageGenerating = { id ->
@@ -431,6 +435,7 @@ internal class ImageToolCoordinator(
 
     /** Switches the assistant bubble between "thinking" and "drawing". */
     fun markAssistantWaitingForImage(id: Long, waiting: Boolean) {
+        if (!isHostAlive()) return
         val index = messages.indexOfFirst { it.id == id }
         if (index < 0) return
         val current = messages[index] as? ChatMessage.AiMessage ?: return
@@ -561,7 +566,11 @@ internal class ImageToolCoordinator(
         // messages.json, treat the fresh file as unreferenced and delete it -
         // the history then loses the picture even though the bubble was shown.
         onPersistConversationThen {
-            activity.runOnUiThread { onRefreshConversationList() }
+            if (isHostAlive()) {
+                activity.runOnUiThread {
+                    if (isHostAlive()) onRefreshConversationList()
+                }
+            }
             imageStackCoordinator.pruneUnusedImages()
         }
         // Tell the native side, so the next prompt sees this turn as a real
@@ -772,6 +781,7 @@ internal class ImageToolCoordinator(
                 return true
             }
         }
+        if (!canUpdateUi(work)) return true
         val reply = ImageTool.formatImageReply(prompt, outFile.name)
         onAppendAiText(aiMsgId, reply, true)
         CriticalLog.log("image", "tool continuation: history has ${messages.size} messages")
@@ -784,6 +794,7 @@ internal class ImageToolCoordinator(
     }
 
     private fun setImageReloadStatus(text: String) {
+        if (!isHostAlive()) return
         val id = reloadStatusMessageId ?: return
         onUpdateAiStatus(id, text)
     }

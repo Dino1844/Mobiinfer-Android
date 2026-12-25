@@ -427,9 +427,13 @@ class SafeHttpClient(
                 } else {
                     blockingTask.run()
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (t: Throwable) {
                 if (completed.compareAndSet(false, true) && cont.isActive) {
                     cont.resumeWithException(t)
+                } else if (t is Error) {
+                    throw t
                 }
             }
         }

@@ -3023,6 +3023,9 @@ void MoeRuntime::submit(const std::string & text, int n_predict) {
     msg.role = "user";
     msg.content = impl->pending_media + effective_text;
     impl->pending_media.clear();
+    if (impl->reader && impl->cancel_requested.load(std::memory_order_acquire)) {
+        impl->finish();
+    }
     impl->last_performance_stats = {0.0, 0.0, 0.0, 0.0, 0.0};
     impl->context_truncated = false;
     impl->reasoning_started = false;

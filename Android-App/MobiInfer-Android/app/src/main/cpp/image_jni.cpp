@@ -292,6 +292,11 @@ private:
     bool     attached_ = false;
 };
 
+static bool has_progress_listener() {
+    std::lock_guard<std::mutex> lock(g_listener_mutex);
+    return g_progress_listener != nullptr;
+}
+
 static jobject acquire_listener_local_ref(JNIEnv * env) {
     if (env == nullptr) {
         return nullptr;
@@ -316,6 +321,9 @@ extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM * vm, void *) {
 
 static void deliver_preview(int pass, int step, int width, int height, const unsigned char * rgb) {
     if (rgb == nullptr || width <= 0 || height <= 0) {
+        return;
+    }
+    if (!has_progress_listener()) {
         return;
     }
     const int64_t pixels_count = static_cast<int64_t>(width) * static_cast<int64_t>(height);
@@ -354,6 +362,9 @@ static void deliver_preview(int pass, int step, int width, int height, const uns
 }
 
 static bool deliver_step(int pass, int stage, int step, int steps, double elapsed_ms) {
+    if (!has_progress_listener()) {
+        return true;
+    }
     ScopedJvmAttach jvm;
     JNIEnv * env = jvm.get();
     if (env == nullptr) {

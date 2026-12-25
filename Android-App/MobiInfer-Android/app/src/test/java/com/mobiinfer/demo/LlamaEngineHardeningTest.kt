@@ -296,6 +296,45 @@ class LlamaEngineHardeningTest {
     }
 
     @Test
+    fun shouldCommitCancelledNativeTurn_onlyCommitsAfterCompletedPrefill() {
+        assertFalse(
+            "Aborted prefill must NOT commit an empty turn to ServerFirstChatBridge",
+            LlamaEngine.shouldCommitCancelledNativeTurn(prefillCompleted = false),
+        )
+        assertTrue(
+            "Cancellation after prefill committed into native history must commit turn to bridge",
+            LlamaEngine.shouldCommitCancelledNativeTurn(prefillCompleted = true),
+        )
+
+        val bridge = ServerFirstChatBridge()
+        val (_, prefillCancelledMsg) = bridge.buildTurnRequest(
+            modelId = "test-model",
+            userText = "aborted during prefill",
+            maxTokens = 64,
+            enableThinking = false,
+            temperature = 0.0f,
+            consumePendingImages = true,
+        )
+        if (LlamaEngine.shouldCommitCancelledNativeTurn(prefillCompleted = false)) {
+            bridge.commitTurn(prefillCancelledMsg, "")
+        }
+        assertFalse("Bridge must remain empty when prefill was aborted", bridge.hasCommittedTurns())
+
+        val (_, decodeCancelledMsg) = bridge.buildTurnRequest(
+            modelId = "test-model",
+            userText = "cancelled during decode",
+            maxTokens = 64,
+            enableThinking = false,
+            temperature = 0.0f,
+            consumePendingImages = true,
+        )
+        if (LlamaEngine.shouldCommitCancelledNativeTurn(prefillCompleted = true)) {
+            bridge.commitTurn(decodeCancelledMsg, "partial")
+        }
+        assertTrue("Bridge must retain turn once prefill completed", bridge.hasCommittedTurns())
+    }
+
+    @Test
     fun llamaEnginePreservesExact57NativeJniContract() {
         val nativeCount = LlamaEngine::class.java.declaredMethods.count { Modifier.isNative(it.modifiers) }
         assertEquals("LlamaEngine JNI external fun count must stay exactly 57", 57, nativeCount)

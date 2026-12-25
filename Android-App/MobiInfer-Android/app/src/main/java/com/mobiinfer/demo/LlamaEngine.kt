@@ -196,6 +196,9 @@ class LlamaEngine private constructor(
             return true
         }
 
+        internal fun shouldCommitCancelledNativeTurn(prefillCompleted: Boolean): Boolean =
+            prefillCompleted
+
         @Volatile
         private var activeBackendDescription: String = ""
 
@@ -2928,6 +2931,7 @@ class LlamaEngine private constructor(
         val jniReplyBuf = StringBuilder()
         var jniFirstTokenNs = 0L
         var enteredNativePrompt = false
+        var prefillCompleted = false
         try {
             pressureController.onInferenceStarted()
             adpfHint.beginInference()
@@ -2954,15 +2958,17 @@ class LlamaEngine private constructor(
                 throw CancellationException("Generation cancelled")
             }
             enteredNativePrompt = true
-            processUserPrompt(message, effectivePredictLength).let { result ->
-                if (result == 3 || _cancelGeneration) {
-                    Log.i(TAG, "User prompt prefill aborted per cancellation (code=$result).")
-                    throw CancellationException("Generation cancelled")
-                }
-                if (result != 0) {
-                    Log.e(TAG, "Failed to process user prompt: $result")
-                    throw IllegalStateException("Failed to process user prompt (code: $result)")
-                }
+            val promptResult = processUserPrompt(message, effectivePredictLength)
+            if (promptResult == 0) {
+                prefillCompleted = true
+            }
+            if (promptResult == 3 || _cancelGeneration) {
+                Log.i(TAG, "User prompt prefill aborted per cancellation (code=$promptResult).")
+                throw CancellationException("Generation cancelled")
+            }
+            if (promptResult != 0) {
+                Log.e(TAG, "Failed to process user prompt: $promptResult")
+                throw IllegalStateException("Failed to process user prompt (code: $promptResult)")
             }
 
             Log.i(TAG, "User prompt processed. Generating assistant prompt...")
@@ -3025,6 +3031,11 @@ class LlamaEngine private constructor(
         } catch (e: CancellationException) {
             Log.i(TAG, "Assistant generation's flow collection cancelled.")
             nativeCancelGeneration()
+            if (enteredNativePrompt) {
+                // Run stateful native cancel cleanup (MoeRuntime::cancel / dense
+                // sampler reset) strictly on llamaDispatcher via generateNextToken().
+                runCatchingNonCancellation { generateNextToken() }
+            }
             val jniTotalMs = (System.nanoTime() - reqStartNs) / 1_000_000.0
             val jniClientTtftMs = if (jniFirstTokenNs > 0L) (jniFirstTokenNs - reqStartNs) / 1_000_000.0 else null
             recordRequestDiagnostics(
@@ -3042,8 +3053,10 @@ class LlamaEngine private constructor(
                     lifecycle = lifecycleDelta,
                 )
             )
-            serverFirstBridge.commitTurn(jniUserMessage, jniReplyBuf.toString())
-            nativeHistorySyncedWithBridge = true
+            if (shouldCommitCancelledNativeTurn(prefillCompleted)) {
+                serverFirstBridge.commitTurn(jniUserMessage, jniReplyBuf.toString())
+                nativeHistorySyncedWithBridge = true
+            }
             _state.value = LlamaState.ModelReady
             if (needsVisionReloadRestore && usesEmbeddedServer) {
                 visionLoadedOnServer = true
@@ -3074,6 +3087,9 @@ class LlamaEngine private constructor(
             )
             try {
                 nativeCancelGeneration()
+                if (enteredNativePrompt) {
+                    generateNextToken()
+                }
             } catch (_: Throwable) {
             }
             _state.value = LlamaState.Error(e)
