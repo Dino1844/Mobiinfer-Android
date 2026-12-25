@@ -448,10 +448,27 @@ static std::string                        g_residual_proj_path;
 static float                              g_residual_proj_scale = 0.0f;
 
 static llama_model                      * g_model;
+static std::atomic<bool>                  g_model_loaded{false};
 static llama_context                    * g_context;
 static bool                               g_moe = false;
 static std::mutex                         g_moe_runtime_mtx;
-static std::unique_ptr<MoeRuntime>        g_moe_runtime;
+static std::shared_ptr<MoeRuntime>        g_moe_runtime;
+// Serializes llamaDispatcher-owned native generation/reset/unload state against
+// non-blocking try_to_lock checks in nativeCancelGeneration().
+static std::mutex                         g_jni_state_mtx;
+static std::atomic<bool>                  g_cancel_generation{false};
+
+static std::shared_ptr<MoeRuntime> acquire_moe_runtime() {
+    std::lock_guard<std::mutex> lock(g_moe_runtime_mtx);
+    return g_moe_runtime;
+}
+
+static bool has_loaded_runtime() {
+    if (g_model_loaded.load(std::memory_order_acquire)) {
+        return true;
+    }
+    return acquire_moe_runtime() != nullptr;
+}
 static std::string                        g_experts_path;
 static int                                g_batch_size = BATCH_SIZE;
 static llama_batch                        g_batch;
@@ -802,8 +819,8 @@ static RuntimeBackend refresh_runtime_backend() {
 }
 
 // MiniCPM5 / V-4.6 thinking toggle. Default off so the first reply is
-// not a long <think> dump.
-static bool                               g_enable_thinking = false;
+// not a long <think> dump. Atomic so off-dispatcher readers/writers never race.
+static std::atomic<bool>                  g_enable_thinking{false};
 
 static void apply_minicpm5_thinking_suffix(std::string &prompt) {
     static const char kAss[] = "<|im_start|>assistant\n";
@@ -818,7 +835,7 @@ static void apply_minicpm5_thinking_suffix(std::string &prompt) {
         }
     }
     prompt += kAss;
-    prompt += g_enable_thinking ? kOpen : kClosed;
+    prompt += g_enable_thinking.load(std::memory_order_acquire) ? kOpen : kClosed;
 }
 
 static std::atomic<bool> g_htp_load_rejected{false};
@@ -1164,7 +1181,7 @@ JNIEXPORT jstring JNICALL
 Java_com_mobiinfer_demo_LlamaEngine_nativeGetActiveBackend(JNIEnv *env, jobject) {
     return jni_guard::jni_catch_all_with_fallback(
         [&]() {
-            if (!g_model && !g_moe_runtime) {
+            if (!has_loaded_runtime()) {
                 refresh_runtime_backend();
             }
             std::lock_guard<std::mutex> lk(g_backend_mu);
@@ -1179,7 +1196,7 @@ JNIEXPORT jstring JNICALL
 Java_com_mobiinfer_demo_LlamaEngine_nativeGetBackendDescription(JNIEnv *env, jobject) {
     return jni_guard::jni_catch_all_with_fallback(
         [&]() {
-            if (!g_model && !g_moe_runtime) {
+            if (!has_loaded_runtime()) {
                 refresh_runtime_backend();
             }
             std::lock_guard<std::mutex> lk(g_backend_mu);
@@ -1194,7 +1211,7 @@ JNIEXPORT jboolean JNICALL
 Java_com_mobiinfer_demo_LlamaEngine_nativeIsLowVmem(JNIEnv * /*env*/, jobject /*unused*/) {
     return jni_guard::jni_catch_all(
         []() -> jboolean {
-            if (!g_model && !g_moe_runtime) {
+            if (!has_loaded_runtime()) {
                 refresh_runtime_backend();
             }
             RuntimeBackend backend = RuntimeBackend::CPU;
@@ -1343,16 +1360,13 @@ Java_com_mobiinfer_demo_LlamaEngine_getLocalApiTelemetryJsonNative(JNIEnv * env,
             // for the sub-5us atomic/ring-buffer snapshot copy.
             const int64_t mem_avail_mb = mobiinfer::read_proc_mem_available_mb();
             std::string json;
-            {
-                std::lock_guard<std::mutex> lock(g_moe_runtime_mtx);
-                if (g_moe_runtime) {
-                    json = g_moe_runtime->localApiTelemetryJson(mem_avail_mb);
-                } else {
-                    mobiinfer::LocalApiTelemetryContext empty_ctx;
-                    empty_ctx.mem_available_mb = mem_avail_mb;
-                    mobiinfer::LocalApiTelemetry empty_tel;
-                    json = empty_tel.to_json(empty_ctx);
-                }
+            if (auto rt = acquire_moe_runtime()) {
+                json = rt->localApiTelemetryJson(mem_avail_mb);
+            } else {
+                mobiinfer::LocalApiTelemetryContext empty_ctx;
+                empty_ctx.mem_available_mb = mem_avail_mb;
+                mobiinfer::LocalApiTelemetry empty_tel;
+                json = empty_tel.to_json(empty_ctx);
             }
             return jni_utf8::new_jstring(env, json);
         },
@@ -1365,9 +1379,8 @@ JNIEXPORT void JNICALL
 Java_com_mobiinfer_demo_LlamaEngine_resetLocalApiTelemetryNative(JNIEnv *, jobject) {
     jni_guard::jni_catch_all_void(
         []() {
-            std::lock_guard<std::mutex> lock(g_moe_runtime_mtx);
-            if (g_moe_runtime) {
-                g_moe_runtime->resetLocalApiTelemetry();
+            if (auto rt = acquire_moe_runtime()) {
+                rt->resetLocalApiTelemetry();
             }
         },
         [](const char * msg) { LOGe("resetLocalApiTelemetryNative threw: %s", msg); });
@@ -1591,7 +1604,7 @@ try {
                 LOGi("Dense Server-First opt-in active: routing dense model through embedded server_context (backend=%s, ngl=%d)",
                      dense_opts.backend_code.c_str(), dense_opts.n_gpu_layers);
             }
-            auto runtime = std::make_unique<MoeRuntime>(
+            auto runtime = std::make_shared<MoeRuntime>(
                 model_path, g_experts_path, memory_budget_mb, g_requested_context_size,
                 g_image_min_tokens, g_image_max_tokens,
                 g_moe && g_elastic_resize_enabled.load(std::memory_order_acquire),
@@ -1664,6 +1677,7 @@ try {
         return 2;
     }
     g_model = model;
+    g_model_loaded.store(true, std::memory_order_release);
     g_loaded_model_path = std::move(loaded_path);
     g_loaded_mmproj_path.clear();
     LOGi("%s: Model loaded successfully on %s!", __func__, runtime_backend_code(g_active_backend));
@@ -1867,9 +1881,12 @@ Java_com_mobiinfer_demo_LlamaEngine_setEnableThinkingNative(JNIEnv * /*env*/,
                                                                      jboolean jenable) {
     jni_guard::jni_catch_all_void(
         [jenable]() {
-            g_enable_thinking = (bool) jenable;
-            if (g_moe_runtime) g_moe_runtime->setThinking(g_enable_thinking);
-            LOGi("setEnableThinkingNative: enable_thinking=%d", (int) g_enable_thinking);
+            const bool enable = (bool) jenable;
+            g_enable_thinking.store(enable, std::memory_order_release);
+            if (auto rt = acquire_moe_runtime()) {
+                rt->setThinking(enable);
+            }
+            LOGi("setEnableThinkingNative: enable_thinking=%d", (int) enable);
         },
         [](const char * msg) { LOGe("setEnableThinkingNative threw: %s", msg); });
 }
@@ -2102,7 +2119,7 @@ static llama_context *init_context(llama_model *model, const int n_ctx = DEFAULT
             summary.kv_page_size  = kv_paged.page_size;
             summary.kv_init_pages = kv_paged.init_pages;
             summary.kv_streaming  = streaming_upfront;
-            summary.thinking      = g_enable_thinking;
+            summary.thinking      = g_enable_thinking.load(std::memory_order_acquire);
             summary.elastic       = false;
             summary.chunk_paging  = false;
             summary.cache_slots   = 0;
@@ -2136,6 +2153,7 @@ extern "C"
 JNIEXPORT jint JNICALL
 Java_com_mobiinfer_demo_LlamaEngine_prepare(JNIEnv * /*env*/, jobject /*unused*/) {
 try {
+    std::lock_guard<std::mutex> state_lock(g_jni_state_mtx);
     g_htp_load_rejected.store(false);
     clear_last_error();
     if (g_moe_runtime) {
@@ -2186,6 +2204,7 @@ try {
             g_ctx_vision = nullptr;
         }
         if (g_model) {
+            g_model_loaded.store(false, std::memory_order_release);
             llama_model_free(g_model);
             g_model = nullptr;
         }
@@ -2200,6 +2219,7 @@ try {
         cpu_params.use_mmap = true;
         g_model = llama_model_load_from_file(g_loaded_model_path.c_str(), cpu_params);
         if (g_model) {
+            g_model_loaded.store(true, std::memory_order_release);
             if (!g_loaded_mmproj_path.empty()) {
                 mobiinfer::ScopedEnvGuard cpu_mtmd_guard;
                 mtmd_context_params mparams = mtmd_context_params_default();
@@ -2290,7 +2310,7 @@ static const char * assistant_turn_prefix() {
         case 460:
         case 461:
         case 47:
-            return g_enable_thinking
+            return g_enable_thinking.load(std::memory_order_acquire)
                 ? "<|im_start|>assistant\n<think>\n"
                 : "<|im_start|>assistant\n<think>\n\n</think>\n\n";
         default:
@@ -2367,7 +2387,7 @@ static std::string chat_add_and_format(const std::string &role, const std::strin
     inputs.use_jinja = true;
     // Same toggle as assistant_turn_prefix()/the thinking suffix: the
     // template must agree with the assistant prefix we decode against.
-    inputs.enable_thinking = g_enable_thinking;
+    inputs.enable_thinking = g_enable_thinking.load(std::memory_order_acquire);
     inputs.reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;
     for (const auto & msg : chat_msgs) {
         inputs.messages.push_back(msg);
@@ -2505,7 +2525,8 @@ static int decode_tokens_in_batches(
         const llama_tokens &tokens,
         llama_pos start_pos,
         const bool compute_last_logit = false,
-        const std::function<void(int32_t, int32_t, int64_t)> & on_progress = {}) {
+        const std::function<void(int32_t, int32_t, int64_t)> & on_progress = {},
+        const bool check_cancel = false) {
     const int total_tokens = (int) tokens.size();
     // Reserve the whole prompt before decoding any batch. After compaction
     // both the batch positions and the caller's cursor must use the new base.
@@ -2525,6 +2546,14 @@ static int decode_tokens_in_batches(
     }
     LOGd("%s: Decode %d tokens starting at position %d", __func__, total_tokens, start_pos);
     for (int i = 0; i < total_tokens; i += step_size) {
+        if (check_cancel && g_cancel_generation.load(std::memory_order_acquire)) {
+            if (i > 0) {
+                llama_memory_seq_rm(llama_get_memory(context), 0, start_pos, -1);
+            }
+            LOGi("%s: cancelled dense prefill at %d/%d tokens; rolled back KV to %d",
+                 __func__, i, total_tokens, (int) start_pos);
+            return 3;
+        }
         const int cur_batch_size = std::min(total_tokens - i, step_size);
         common_batch_clear(batch);
         LOGv("%s: Preparing a batch size of %d starting at: %d", __func__, cur_batch_size, i);
@@ -2551,6 +2580,7 @@ static int decode_tokens_in_batches(
 }
 
 static int apply_system_prompt(JNIEnv *env, jstring jsystem_prompt, bool keep_state) {
+    std::lock_guard<std::mutex> state_lock(g_jni_state_mtx);
     if (g_moe_runtime) {
         ScopedJniUtfChars text(env, jsystem_prompt);
         if (!text) {
@@ -2668,7 +2698,7 @@ static int apply_system_prompt(JNIEnv *env, jstring jsystem_prompt, bool keep_st
     if (!g_tool_schemas_json.empty()) {
         common_chat_templates_inputs inputs;
         inputs.use_jinja = true;
-        inputs.enable_thinking = g_enable_thinking;
+        inputs.enable_thinking = g_enable_thinking.load(std::memory_order_acquire);
         inputs.reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;
         inputs.add_generation_prompt = true;
         common_chat_msg system;
@@ -3015,6 +3045,7 @@ Java_com_mobiinfer_demo_LlamaEngine_fullReset(JNIEnv *env, jobject) {
     jni_guard::jni_catch_all_void_or_throw(
         env,
         [&]() {
+            std::lock_guard<std::mutex> state_lock(g_jni_state_mtx);
             if (g_moe_runtime) {
                 g_moe_runtime->reset();
                 return;
@@ -3076,8 +3107,23 @@ JNIEXPORT void JNICALL
 Java_com_mobiinfer_demo_LlamaEngine_nativeCancelGeneration(JNIEnv *, jobject) {
     jni_guard::jni_catch_all_void(
         []() {
-            if (g_moe_runtime) { g_moe_runtime->cancel(); return; }
-            common_sampler_reset(g_sampler);
+            g_cancel_generation.store(true, std::memory_order_release);
+            if (auto rt = acquire_moe_runtime()) {
+                std::unique_lock<std::mutex> state_lock(g_jni_state_mtx, std::try_to_lock);
+                if (state_lock.owns_lock()) {
+                    rt->cancel();
+                } else {
+                    rt->requestCancel();
+                }
+                return;
+            }
+            std::unique_lock<std::mutex> state_lock(g_jni_state_mtx, std::try_to_lock);
+            if (!state_lock.owns_lock()) {
+                return;
+            }
+            if (g_sampler) {
+                common_sampler_reset(g_sampler);
+            }
             assistant_ss.str("");
             assistant_ss.clear();
             cached_token_chars.clear();
@@ -3096,6 +3142,8 @@ Java_com_mobiinfer_demo_LlamaEngine_processUserPrompt(
         jint n_predict
 ) {
 try {
+    std::lock_guard<std::mutex> state_lock(g_jni_state_mtx);
+    g_cancel_generation.store(false, std::memory_order_release);
     g_context_truncated = false;
     reset_dense_diagnostics();
     if (g_moe_runtime) {
@@ -3244,11 +3292,16 @@ try {
         }
 
         const int base_pos = (int) current_position;
-        if (decode_tokens_in_batches(
+        const int decode_rc = decode_tokens_in_batches(
                 g_context, g_batch, user_tokens, current_position, true,
                 [&](int32_t evaluated, int32_t total, int64_t elapsed_ms) {
                     notify_prefill_progress(env, thiz, base_pos + evaluated, base_pos + total, base_pos, elapsed_ms);
-                })) {
+                },
+                /*check_cancel=*/true);
+        if (decode_rc == 3) {
+            return 3;
+        }
+        if (decode_rc != 0) {
             LOGe("%s: llama_decode() failed!", __func__);
             return 2;
         }
@@ -3714,6 +3767,7 @@ Java_com_mobiinfer_demo_LlamaEngine_restoreHistory(
 
             // Record the turns in template shape first: the next system prompt
             // prepends them when the model's template renders tools.
+            std::lock_guard<std::mutex> state_lock(g_jni_state_mtx);
             tool_history_begin(turns);
 
             if (g_moe_runtime) {
@@ -3756,6 +3810,7 @@ Java_com_mobiinfer_demo_LlamaEngine_generateNextToken(
     return jni_guard::jni_catch_all_or_throw(
         env,
         [&]() -> jstring {
+            std::lock_guard<std::mutex> state_lock(g_jni_state_mtx);
             if (g_moe_runtime) {
                 bool done = false;
                 const auto chunk = g_moe_runtime->next(done, [&](const PrefillProgress & prog) {
@@ -3951,9 +4006,8 @@ Java_com_mobiinfer_demo_LlamaEngine_nativeConfigureKvSnapshots(
             }
             bool propagated = false;
             if (reopened) {
-                std::lock_guard<std::mutex> lock(g_moe_runtime_mtx);
-                if (g_moe_runtime) {
-                    g_moe_runtime->setSessionKvSnapshotStore(
+                if (auto rt = acquire_moe_runtime()) {
+                    rt->setSessionKvSnapshotStore(
                         active_store, g_session_kv_snap_enabled, k_session_kv_snap_min_tokens);
                     propagated = true;
                 }
@@ -4057,11 +4111,8 @@ Java_com_mobiinfer_demo_LlamaEngine_nativeClearKvSnapshots(
                     cleared_any = true;
                 }
             }
-            {
-                std::lock_guard<std::mutex> lock(g_moe_runtime_mtx);
-                if (g_moe_runtime) {
-                    g_moe_runtime->invalidateKvSnapPreload();
-                }
+            if (auto rt = acquire_moe_runtime()) {
+                rt->invalidateKvSnapPreload();
             }
             if (!cleared_any) {
                 return JNI_FALSE;
@@ -4079,12 +4130,9 @@ Java_com_mobiinfer_demo_LlamaEngine_nativeReadLastRequestDiagnostics(
         JNIEnv *env, jobject) {
     return jni_guard::jni_catch_all_with_fallback(
         [&]() -> jstring {
-            {
-                std::lock_guard<std::mutex> lock(g_moe_runtime_mtx);
-                if (g_moe_runtime) {
-                    const std::string payload = g_moe_runtime->lastRequestDiagnosticsJson();
-                    return jni_utf8::new_jstring(env, payload);
-                }
+            if (auto rt = acquire_moe_runtime()) {
+                const std::string payload = rt->lastRequestDiagnosticsJson();
+                return jni_utf8::new_jstring(env, payload);
             }
             if (!g_context || !g_dense_diag_has_turn) {
                 return jni_utf8::new_jstring(env, "{}");
@@ -4235,7 +4283,8 @@ Java_com_mobiinfer_demo_LlamaEngine_nativeMoeStats(JNIEnv * env, jobject /*unuse
     return jni_guard::jni_catch_all_with_fallback(
         [&]() -> jstring {
             const bool kv_paged_active = mobiinfer::pressure_controller().is_kv_paged();
-            if (!g_moe_runtime) {
+            auto rt = acquire_moe_runtime();
+            if (!rt) {
                 const int effective_ctx = g_context ? (int) llama_n_ctx(g_context) : 0;
                 const nlohmann::json j = {
                     { "ready",           false },
@@ -4245,7 +4294,7 @@ Java_com_mobiinfer_demo_LlamaEngine_nativeMoeStats(JNIEnv * env, jobject /*unuse
                 };
                 return jni_utf8::new_jstring(env, j.dump());
             }
-            nlohmann::json j = mobiinfer::moe_window_stats_to_json(g_moe_runtime->moeWindowStats());
+            nlohmann::json j = mobiinfer::moe_window_stats_to_json(rt->moeWindowStats());
             j["kv_paged_active"] = kv_paged_active;
             return jni_utf8::new_jstring(env, j.dump());
         },
@@ -4254,12 +4303,14 @@ Java_com_mobiinfer_demo_LlamaEngine_nativeMoeStats(JNIEnv * env, jobject /*unuse
 }
 
 static void unload_native_state() {
+    std::lock_guard<std::mutex> state_lock(g_jni_state_mtx);
+    g_cancel_generation.store(false, std::memory_order_release);
     {
         std::lock_guard<std::mutex> lock(g_residual_proj_mtx);
         g_residual_proj_path.clear();
         g_residual_proj_scale = 0.0f;
     }
-    std::unique_ptr<MoeRuntime> runtime_to_destroy;
+    std::shared_ptr<MoeRuntime> runtime_to_destroy;
     {
         std::lock_guard<std::mutex> lock(g_moe_runtime_mtx);
         runtime_to_destroy = std::move(g_moe_runtime);
@@ -4289,6 +4340,7 @@ static void unload_native_state() {
     llama_batch_free(g_batch);
     g_batch = {};
     llama_free(g_context);
+    g_model_loaded.store(false, std::memory_order_release);
     llama_model_free(g_model);
     g_context = nullptr;
     g_model = nullptr;

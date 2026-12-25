@@ -2,6 +2,7 @@ package com.mobiinfer.demo
 
 import android.content.Context
 import android.util.Log
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -78,6 +79,8 @@ class TtsEngine private constructor(
                 System.loadLibrary("mobiinfer") // omni_jni is compiled into the same shared lib
                 Log.i(TAG, "TTS native library loaded")
                 // Don't auto-init; wait for loadModel to be called
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to load native library", e)
                 _state.value = TtsState.Error(e)
@@ -113,6 +116,8 @@ class TtsEngine private constructor(
             _state.value = TtsState.Ready
             Log.i(TAG, "VoxCPM2 runtime ready")
             return@withContext true
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Log.e(TAG, "Error loading VoxCPM2 model", e)
             _state.value = TtsState.Error(e)
@@ -153,6 +158,8 @@ class TtsEngine private constructor(
             Log.i(TAG, "Speech generated: $outputPath (${File(outputPath).length() / 1024} KB)")
             _state.value = TtsState.Ready
             return@withContext true
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Log.e(TAG, "Error during TTS generation", e)
             _state.value = TtsState.Error(e)
@@ -172,6 +179,8 @@ class TtsEngine private constructor(
                         isLoaded = false
                         Log.i(TAG, "TTS engine destroyed")
                     }
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Throwable) {
                     Log.w(TAG, "TTS native teardown failed", e)
                 } finally {

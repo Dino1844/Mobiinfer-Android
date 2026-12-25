@@ -546,6 +546,8 @@ class ImageEngine private constructor(
         if (!isLoaded) return
         try {
             onNativeFree?.invoke() ?: nativeFree()
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (t: Throwable) {
             try {
                 Log.w(TAG, "nativeFree failed", t)
@@ -808,6 +810,9 @@ class ImageEngine private constructor(
             _state.value = ImageState.Ready
             Log.i(TAG, "Image generated with seed $usedSeed: $outputPath (${File(outputPath).length() / 1024} KB)")
             return usedSeed
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            outcome = "cancelled"
+            throw e
         } catch (e: Exception) {
             outcome = "error: ${e.javaClass.simpleName}: ${e.message}"
             _state.value = ImageState.Error(e)

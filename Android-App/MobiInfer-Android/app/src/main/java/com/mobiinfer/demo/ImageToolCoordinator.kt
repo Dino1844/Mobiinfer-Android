@@ -82,13 +82,20 @@ internal class ImageToolCoordinator(
     // Image work must not die with the Activity: leaving the screen (settings,
     // rotation fallback) used to cancel the job and report a failure even
     // though the native draw was still running. See MainActivity.onStop().
+    // Once onHostDestroy() runs, the scope is cancelled immediately if idle,
+    // or deterministically when the in-flight draw completes.
     private val imageWorkScope: CoroutineScope =
         CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     internal data class ImageWork(val conversationId: String, val loadToken: Long, val token: Long)
 
     private var activeWork: ImageWork? = null
-    private var hostDetached = false
+
+    @Volatile
+    private var hostDetached: Boolean = false
+
+    @Volatile
+    private var hostDestroyed: Boolean = false
 
     internal fun startImageWork(): ImageWork? {
         val id = currentConversationId() ?: return null
@@ -101,7 +108,7 @@ internal class ImageToolCoordinator(
             currentConversationLoadToken() == work.loadToken
 
     private fun isHostDetached(): Boolean =
-        hostDetached || activity.isFinishing || activity.isDestroyed || activity.isChangingConfigurations
+        hostDetached || hostDestroyed || activity.isFinishing || activity.isDestroyed || activity.isChangingConfigurations
 
     private fun canUpdateUi(work: ImageWork): Boolean = owns(work) && !isHostDetached()
 
@@ -149,12 +156,33 @@ internal class ImageToolCoordinator(
             } finally {
                 if (imageJob === coroutineContext[Job]) imageJob = null
                 imageStackCoordinator.releaseImageEngineIfPending()
-                onImageStackIdle()
+                if (!isHostDetached()) {
+                    onImageStackIdle()
+                }
+                cancelScopeIfHostDestroyed()
             }
         }
         imageJob = job
         job.start()
         return job
+    }
+
+    /**
+     * Marks the owning Activity destroyed and cancels [imageWorkScope]
+     * immediately when idle, or guarantees cancellation in the active draw's
+     * completion handler once the native draw finishes and persists its output
+     * on [ConversationStore.writeScope].
+     */
+    fun onHostDestroy() {
+        hostDestroyed = true
+        hostDetached = true
+        destroyIfIdle()
+    }
+
+    private fun cancelScopeIfHostDestroyed() {
+        if (hostDestroyed) {
+            imageWorkScope.cancel()
+        }
     }
 
     /**
@@ -424,6 +452,11 @@ internal class ImageToolCoordinator(
             Log.i(TAG, "Image tool finished: served=$ok")
             CriticalLog.log("image", "tool flow finished: served=$ok")
         }.invokeOnCompletion { cause ->
+            // A cancellation here is routine: the streaming job
+            // that produced this call is cancelled on purpose once
+            // the tool fires, and leaving the screen cancels the
+            // image job as well. Only real failures are worth a
+            // line; the served= line above already records the rest.
             if (cause != null && cause !is CancellationException) {
                 CriticalLog.log("image", "tool flow failed: ${cause.javaClass.simpleName}: ${cause.message}")
             }
@@ -473,7 +506,9 @@ internal class ImageToolCoordinator(
             // its in-memory snapshot before queuing the append, so a subsequent
             // onStop/save cannot overwrite the result with a stale snapshot.
             completedDraws.emit(CompletedDraw(conversationId, result))
-            ConversationStore.writeScope.launch {
+            // Run on process-lived ConversationStore.writeScope without capturing
+            // Activity/adapter references so imageWorkScope can be cancelled cleanly.
+            ConversationStore.writeScope.launch(NonCancellable) {
                 runCatchingNonCancellation {
                     ConversationStore.appendDetachedImageResult(appCtx, conversationId, result)
                 }.onFailure { Log.w(TAG, "Could not persist a detached image result", it) }
@@ -654,7 +689,7 @@ internal class ImageToolCoordinator(
                 // failed", and only the log can tell them apart.
                 CriticalLog.log("image", "tool preparation cancelled: ${e.message}")
                 drawUi.stop()
-                return false
+                throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Image tool: preparation failed", e)
                 CriticalLog.log("image", "tool preparation failed: ${e.javaClass.simpleName}: ${e.message}")

@@ -2462,6 +2462,10 @@ bool MoeRuntime::start() {
         ++attempts;
         const auto attempt_tp = steady_clock::now();
         impl->server = std::make_unique<server_context>();
+        {
+            std::lock_guard<std::mutex> lock(impl->server_wakeup_mtx);
+            impl->wakeup_server = impl->server.get();
+        }
         if (!impl->params.moe_experts.empty() && impl->params.n_ctx_checkpoints > 0) {
             const auto & probe = impl->memory_probe;
             const auto wm = mobiinfer::resolve_default_chunk_watermarks(probe.phys_ram_bytes, probe.kv_streaming);
@@ -3167,7 +3171,7 @@ std::string MoeRuntime::next(bool & done, const PrefillProgressCallback & on_pro
     done = false;
     if (!impl->reader) { done = true; return {}; }
     impl->check_worker();
-    while (auto result = impl->reader->next([this] { return impl->failed(); })) {
+    while (auto result = impl->reader->next([this] { return impl->is_cancelled_or_failed(); })) {
         if (result->is_error()) {
             const auto error = result->to_json().dump();
             impl->finish();
@@ -3251,11 +3255,16 @@ std::string MoeRuntime::next(bool & done, const PrefillProgressCallback & on_pro
     return {};
 }
 
-void MoeRuntime::cancel() {
+void MoeRuntime::requestCancel() {
     impl->cancel_requested.store(true, std::memory_order_release);
-    if (impl->server) {
-        impl->server->wakeup();
+    std::lock_guard<std::mutex> lock(impl->server_wakeup_mtx);
+    if (impl->wakeup_server != nullptr) {
+        impl->wakeup_server->wakeup();
     }
+}
+
+void MoeRuntime::cancel() {
+    requestCancel();
     impl->finish();
 }
 
