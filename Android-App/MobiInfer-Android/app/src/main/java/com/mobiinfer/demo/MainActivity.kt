@@ -3248,7 +3248,10 @@ class MainActivity : AppCompatActivity() {
                 if (imageCall == null && agentToolsCoordinator.isAnyToolEnabled() &&
                     AgentToolsProtocol.parseAgentToolCalls(response.toString()).isNotEmpty()
                 ) {
-                    runAgentToolsFollowUpLoop(aiMsgId, userMsg, response.toString())
+                    val finalVisible = runAgentToolsFollowUpLoop(aiMsgId, userMsg, response.toString())
+                    if (AssistantReply.parse(finalVisible).answer.isBlank()) {
+                        excludeUserFromHistory = true
+                    }
                 }
             } catch (e: CancellationException) {
                 status = getString(R.string.reply_stopped)
@@ -3299,80 +3302,104 @@ class MainActivity : AppCompatActivity() {
         aiMsgId: Long,
         rawUserMessage: String,
         initialModelOutput: String,
-    ) {
-        withContext(Dispatchers.Main) {
-            enableInput(false)
-            chatAdapter.setActiveAiMessage(aiMsgId)
-            val idx = messages.indexOfFirst { it.id == aiMsgId }
-            if (idx >= 0) {
-                val cur = messages[idx] as? ChatMessage.AiMessage
-                if (cur != null) {
-                    messages[idx] = cur.copy(
-                        text = AgentToolsProtocol.stripToolCalls(initialModelOutput),
-                        isGenerating = true,
+    ): String {
+        val toolTurnGeneration = engine.currentHistoryGeneration()
+        var latestVisibleText = AgentToolsProtocol.stripToolCalls(initialModelOutput)
+        if (activeReplyMessageId == aiMsgId) {
+            setAiText(aiMsgId, latestVisibleText)
+        }
+
+        try {
+            val outcome = agentToolsCoordinator.runToolLoop(
+                rawUserMessage = rawUserMessage,
+                initialModelOutput = initialModelOutput,
+                onStatusUpdate = { statusLabel ->
+                    withContext(Dispatchers.Main) {
+                        if (activeReplyMessageId == aiMsgId) {
+                            updateAiStatus(aiMsgId, statusLabel)
+                        }
+                    }
+                },
+                onTraceUpdated = { summary, details ->
+                    withContext(Dispatchers.Main) {
+                        if (activeReplyMessageId == aiMsgId) {
+                            updateAiToolActivity(aiMsgId, summary, details)
+                        }
+                    }
+                },
+                runFollowUpTurn = { followUp ->
+                    withContext(Dispatchers.Main) {
+                        if (activeReplyMessageId == aiMsgId) {
+                            updateAiStatus(aiMsgId, null)
+                        }
+                    }
+                    if (!engine.isReady) {
+                        null
+                    } else {
+                        val toolEntries = followUp.results.mapIndexed { idx, result ->
+                            ServerFirstChatBridge.ToolResultEntry(
+                                callId = result.callId,
+                                toolName = result.toolName,
+                                argumentsJson = followUp.requests.getOrNull(idx)?.argumentsJson ?: "{}",
+                                content = result.content,
+                                isError = result.isError,
+                            )
+                        }
+                        val roundRaw = StringBuilder()
+                        var followUpError: Throwable? = null
+                        engine.sendToolResultTurn(
+                            toolResults = toolEntries,
+                            forceFinalSynthesis = followUp.forceFinalSynthesis,
+                        )
+                            .catch { err ->
+                                if (err is CancellationException) throw err
+                                followUpError = err
+                                withContext(Dispatchers.Main) {
+                                    if (activeReplyMessageId == aiMsgId) {
+                                        Toast.makeText(
+                                            this@MainActivity,
+                                            formatStreamErrorMessage(err),
+                                            Toast.LENGTH_LONG,
+                                        ).show()
+                                    }
+                                }
+                            }
+                            .collect { token ->
+                                roundRaw.append(token)
+                                val visible = AgentToolsProtocol.stripToolCalls(roundRaw.toString())
+                                latestVisibleText = visible
+                                withContext(Dispatchers.Main) {
+                                    if (activeReplyMessageId == aiMsgId) {
+                                        setAiText(aiMsgId, visible)
+                                        persistDuringStreaming()
+                                    }
+                                }
+                            }
+                        if (followUpError != null) null else roundRaw.toString()
+                    }
+                },
+            )
+            if (outcome is AgentToolsEngine.LoopOutcome.Completed) {
+                latestVisibleText = AgentToolsProtocol.stripToolCalls(outcome.finalRawOutput)
+                if (activeReplyMessageId == aiMsgId) {
+                    setAiText(aiMsgId, latestVisibleText)
+                }
+            }
+        } finally {
+            // Reconcile only the owning turn's history generation so a detached
+            // conversation switch can never alter the newly active chat's history.
+            withContext(NonCancellable) {
+                runCatchingNonCancellation {
+                    engine.finalizeToolLoopTurn(
+                        finalAssistantText = latestVisibleText,
+                        expectedGeneration = toolTurnGeneration,
                     )
-                    chatAdapter.submitList(messages.toList()) { followStreamingIfAtBottom() }
+                }.onFailure { err ->
+                    Log.w(TAG, "Failed to reconcile engine history after tool loop", err)
                 }
             }
         }
-
-        val outcome = agentToolsCoordinator.runToolLoop(
-            rawUserMessage = rawUserMessage,
-            initialModelOutput = initialModelOutput,
-            onStatusUpdate = { statusLabel ->
-                withContext(Dispatchers.Main) {
-                    updateAiStatus(aiMsgId, statusLabel)
-                }
-            },
-            onTraceUpdated = { summary, details ->
-                withContext(Dispatchers.Main) {
-                    updateAiToolActivity(aiMsgId, summary, details)
-                }
-            },
-            runFollowUpModelTurn = { followUpPrompt ->
-                withContext(Dispatchers.Main) {
-                    updateAiStatus(aiMsgId, null)
-                }
-                if (!engine.isReady) {
-                    null
-                } else {
-                    val roundRaw = StringBuilder()
-                    var followUpError: Throwable? = null
-                    engine.sendUserPrompt(followUpPrompt)
-                        .catch { err ->
-                            if (err is CancellationException) throw err
-                            followUpError = err
-                            withContext(Dispatchers.Main) {
-                                Toast.makeText(
-                                    this@MainActivity,
-                                    formatStreamErrorMessage(err),
-                                    Toast.LENGTH_LONG,
-                                ).show()
-                            }
-                        }
-                        .collect { token ->
-                            roundRaw.append(token)
-                            val visible = AgentToolsProtocol.stripToolCalls(roundRaw.toString())
-                            withContext(Dispatchers.Main) {
-                                val idx = messages.indexOfFirst { it.id == aiMsgId }
-                                if (idx >= 0) {
-                                    val cur = messages[idx] as? ChatMessage.AiMessage
-                                    if (cur != null) {
-                                        messages[idx] = cur.copy(text = visible, isGenerating = true)
-                                    }
-                                }
-                                chatAdapter.updateStreamingText(aiMsgId, visible)
-                                followStreamingIfAtBottom()
-                            }
-                            persistDuringStreaming()
-                        }
-                    if (followUpError != null) null else roundRaw.toString()
-                }
-            },
-        )
-        if (outcome is AgentToolsEngine.LoopOutcome.Completed) {
-            setAiText(aiMsgId, AgentToolsProtocol.stripToolCalls(outcome.finalRawOutput))
-        }
+        return latestVisibleText
     }
 
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
