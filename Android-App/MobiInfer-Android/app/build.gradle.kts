@@ -84,6 +84,36 @@ private val hexagonToolsRoot: String? = hexagonSdkRoot?.let { sdk ->
         ?: error("Set HEXAGON_TOOLS_ROOT to the Hexagon tools directory")
 }
 
+// Resolve short Git commit SHA for crash-report provenance headers (strictly
+// hex or "unknown"; safe when building outside a git checkout).
+val buildGitCommit: String = run {
+    val override = (project.findProperty("buildGitCommit") as String?)?.trim()?.lowercase()
+    val raw = if (!override.isNullOrEmpty()) {
+        override
+    } else {
+        runCatching {
+            val repoDir = rootProject.projectDir.parentFile?.parentFile ?: projectDir
+            val proc = ProcessBuilder("git", "rev-parse", "--short=12", "HEAD")
+                .directory(repoDir)
+                .redirectErrorStream(true)
+                .start()
+            val out = proc.inputStream.bufferedReader().readText().trim().lowercase()
+            if (proc.waitFor() == 0) out else ""
+        }.getOrDefault("")
+    }
+    if (Regex("^[0-9a-f]{7,40}$").matches(raw)) raw.take(12) else "unknown"
+}
+
+// Optional pinned official APK signing certificate SHA-256 short prefix (16 lowercase hex).
+val officialSigningCertSha256Short: String = run {
+    val raw = (project.findProperty("officialSigningCertSha256") as String?)
+        ?.trim()
+        ?.lowercase()
+        ?.replace(":", "")
+        .orEmpty()
+    if (Regex("^[0-9a-f]{16,64}$").matches(raw)) raw.take(16) else ""
+}
+
 android {
     namespace = "com.mobiinfer.demo"
     compileSdk {
@@ -116,6 +146,12 @@ android {
             "update_manifest_url",
             providers.gradleProperty("updateManifestUrl")
                 .getOrElse("https://mobiinfer.yiguzhaojin.cn/update.json"),
+        )
+        buildConfigField("String", "GIT_COMMIT", "\"$buildGitCommit\"")
+        buildConfigField(
+            "String",
+            "OFFICIAL_SIGNING_CERT_SHA256_SHORT",
+            "\"$officialSigningCertSha256Short\"",
         )
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
@@ -256,10 +292,12 @@ android {
         }
     }
 
-    // Required for resValue(...) in defaultConfig: the update manifest endpoint
-    // is injected as a string resource instead of being hardcoded in Kotlin.
+    // Required for resValue(...) and buildConfigField(...) in defaultConfig:
+    // the update manifest endpoint and build provenance are injected at build
+    // time instead of being hardcoded in Kotlin.
     buildFeatures {
         resValues = true
+        buildConfig = true
     }
 
     buildTypes {
@@ -584,6 +622,7 @@ val imageGenRepoRoot = file("../../..").absoluteFile
 val imageGenSrcDir = File(imageGenRepoRoot, "tools/imagegen")
 val imageGenJniFile = file("src/main/cpp/image_jni.cpp")
 val imageGenEnvGuardFile = file("src/main/cpp/android_env_guard.h")
+val imageGenPropRegistryFile = file("src/main/cpp/android_prop_registry.h")
 val imageGenJniUtf8File = file("src/main/cpp/jni_utf8.h")
 val imageGenLockFile = File(imageGenRepoRoot, "patches/sdcpp/source.lock")
 val imageGenPatchesDir = File(imageGenRepoRoot, "patches/sdcpp")
@@ -627,6 +666,7 @@ val imageGenBuildKey: String = run {
     }
     feedFile("image_jni.cpp", imageGenJniFile)
     feedFile("android_env_guard.h", imageGenEnvGuardFile)
+    feedFile("android_prop_registry.h", imageGenPropRegistryFile)
     feedFile("jni_utf8.h", imageGenJniUtf8File)
     digest.digest().joinToString("") { b -> "%02x".format(b) }.take(16)
 }
