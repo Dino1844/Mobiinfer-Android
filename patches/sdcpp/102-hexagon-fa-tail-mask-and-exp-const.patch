@@ -1,0 +1,47 @@
+diff --git a/ggml/src/ggml-hexagon/htp/flash-attn-ops.c b/ggml/src/ggml-hexagon/htp/flash-attn-ops.c
+index 74ca721..fa68fc3 100644
+--- a/ggml/src/ggml-hexagon/htp/flash-attn-ops.c
++++ b/ggml/src/ggml-hexagon/htp/flash-attn-ops.c
+@@ -1182,7 +1182,7 @@ static inline void fa_softmax_impl(
+                 }
+             } else {
+                 size_t c = 0;
+-                for (; c + 64 < kv_rows; c += 128) {
++                for (; c + 128 <= kv_rows; c += 128) {
+                     size_t             ci0       = c / 64;
+                     size_t             ci1       = ci0 + 1;
+                     const __fp16 *     in_dtile0 = s_ld_base + ci0 * HMX_FP16_TILE_N_ELMS * 2;
+@@ -1319,7 +1319,7 @@ static inline void fa_softmax_impl(
+                 v_s_rowmax1 = v_s_rowmax1_fused;
+             } else {
+                 size_t c = 0;
+-                for (; c + 64 < kv_rows; c += 128) {
++                for (; c + 128 <= kv_rows; c += 128) {
+                     size_t ci0 = c / 64;
+                     size_t ci1 = ci0 + 1;
+                     v_s_rowmax0 = Q6_Vhf_vmax_VhfVhf(v_s_rowmax0, my_row_buf0[ci0]);
+@@ -1385,7 +1385,7 @@ static inline void fa_softmax_impl(
+             HVX_Vector       v_p_rowsum1 = v_zero;
+ 
+             size_t c = 0;
+-            for (; c + 64 < kv_rows; c += 128) {
++            for (; c + 128 <= kv_rows; c += 128) {
+                 size_t     ci0          = c / 64;
+                 size_t     ci1          = ci0 + 1;
+ 
+diff --git a/ggml/src/ggml-hexagon/htp/hvx-exp.h b/ggml/src/ggml-hexagon/htp/hvx-exp.h
+index 93ca8cf..e1fb2f3 100644
+--- a/ggml/src/ggml-hexagon/htp/hvx-exp.h
++++ b/ggml/src/ggml-hexagon/htp/hvx-exp.h
+@@ -230,7 +230,10 @@ static inline HVX_Vector hvx_vec_exp2_f16(HVX_Vector x_v) {
+     HVX_Vector x_qf16 = Q6_Vqf16_vsub_VhfVhf(x_v, f_v);        // fractional part in qf16
+ 
+     // Horner: y = ((((E5*x + E4)*x + E3)*x + E2)*x + E1)*x + E0
+-    HVX_Vector y = Q6_Vqf16_vmpy_Vqf16Vqf16(Q6_Vh_vsplat_R(0x5082), x_qf16); // E5*x
++    // Use IEEE fp16 E5 (0x0909 = 1.53661e-4 ~= ln(2)^6 / 720) with Vqf16*Vhf instead of
++    // raw qf16 0x5082 so -enable-xqf-gen on v79/v81/v85 cannot rewrite it into
++    // V6_vmpy_qf16_mix_hf(x.qf16, 0x5082.hf) (+36.0625).
++    HVX_Vector y = Q6_Vqf16_vmpy_Vqf16Vhf(x_qf16, Q6_Vh_vsplat_R(0x0909));   // E5*x
+     y            = Q6_Vqf16_vadd_Vqf16Vhf(y, Q6_Vh_vsplat_R(0x157d));        // + E4
+     y            = Q6_Vqf16_vmpy_Vqf16Vqf16(y, x_qf16);
+     y            = Q6_Vqf16_vadd_Vqf16Vhf(y, Q6_Vh_vsplat_R(0x20ed));        // + E3
