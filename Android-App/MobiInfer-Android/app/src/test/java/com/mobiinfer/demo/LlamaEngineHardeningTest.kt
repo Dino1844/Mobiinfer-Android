@@ -296,14 +296,14 @@ class LlamaEngineHardeningTest {
     }
 
     @Test
-    fun shouldCommitCancelledNativeTurn_onlyCommitsAfterCompletedPrefill() {
+    fun shouldCommitCancelledNativeTurn_requiresVisibleAssistantOutput() {
         assertFalse(
             "Aborted prefill must NOT commit an empty turn to ServerFirstChatBridge",
-            LlamaEngine.shouldCommitCancelledNativeTurn(prefillCompleted = false),
+            LlamaEngine.shouldCommitCancelledNativeTurn(assistantContent = ""),
         )
         assertTrue(
-            "Cancellation after prefill committed into native history must commit turn to bridge",
-            LlamaEngine.shouldCommitCancelledNativeTurn(prefillCompleted = true),
+            "Cancellation after a visible answer must commit the partial turn to bridge",
+            LlamaEngine.shouldCommitCancelledNativeTurn(assistantContent = "partial"),
         )
 
         val bridge = ServerFirstChatBridge()
@@ -315,7 +315,7 @@ class LlamaEngineHardeningTest {
             temperature = 0.0f,
             consumePendingImages = true,
         )
-        if (LlamaEngine.shouldCommitCancelledNativeTurn(prefillCompleted = false)) {
+        if (LlamaEngine.shouldCommitCancelledNativeTurn(assistantContent = "")) {
             bridge.commitTurn(prefillCancelledMsg, "")
         }
         assertFalse("Bridge must remain empty when prefill was aborted", bridge.hasCommittedTurns())
@@ -328,10 +328,10 @@ class LlamaEngineHardeningTest {
             temperature = 0.0f,
             consumePendingImages = true,
         )
-        if (LlamaEngine.shouldCommitCancelledNativeTurn(prefillCompleted = true)) {
+        if (LlamaEngine.shouldCommitCancelledNativeTurn(assistantContent = "partial")) {
             bridge.commitTurn(decodeCancelledMsg, "partial")
         }
-        assertTrue("Bridge must retain turn once prefill completed", bridge.hasCommittedTurns())
+        assertTrue("Bridge must retain turn once a partial answer was visible", bridge.hasCommittedTurns())
     }
 
     @Test
