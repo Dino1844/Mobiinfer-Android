@@ -3310,6 +3310,12 @@ class MainActivity : AppCompatActivity() {
         }
 
         try {
+            if (!engine.supportsStructuredAgentToolFollowUp()) {
+                throw UnsupportedOperationException(
+                    "Agent tool follow-up requires Server-First. " +
+                        "The current JNI backend cannot render role:tool or enforce tool_choice=none."
+                )
+            }
             val outcome = agentToolsCoordinator.runToolLoop(
                 rawUserMessage = rawUserMessage,
                 initialModelOutput = initialModelOutput,

@@ -502,6 +502,95 @@ class ServerFirstChatBridgeTest {
     }
 
     @Test
+    fun resizedOrRotatedDirectRgbAttachmentSurvivesToolTurnAndNativeHistoryReplay() {
+        val sourceBytes = byteArrayOf(
+            0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte(),
+            0x52, 0x45, 0x50, 0x4C, 0x41, 0x59,
+        )
+        val directPlan = MediaAttachmentHelper.decideImageEncodePlan(
+            rawBytes = sourceBytes,
+            sampleSize = 1,
+            decodedWidth = 1920,
+            decodedHeight = 1080,
+            scaledWidth = 1080,
+            scaledHeight = 1920,
+            exifOrientationOverride = MediaAttachmentHelper.EXIF_ORIENTATION_ROTATE_90,
+        )
+        assertTrue(MediaAttachmentHelper.shouldExtractDirectRgb(directPlan.action, preferRawRgb = true))
+
+        val bridge = ServerFirstChatBridge()
+        bridge.setSystemPrompt("Describe images precisely.")
+        bridge.setToolSchemas(
+            """[{"type":"function","function":{"name":"web_search","parameters":{"type":"object"}}}]"""
+        )
+
+        // This is the replayable source retained alongside the transformed RGB fast path.
+        val replayUri = bridge.addPendingImage(sourceBytes)
+        val (initialRequest, initialUser) = bridge.buildTurnRequest(
+            modelId = "qwen4-vl",
+            userText = "What is in this image?",
+            maxTokens = 256,
+            enableThinking = false,
+            temperature = 0.0f,
+        )
+        val initialUserMessage = initialRequest.messages.filterIsInstance<LocalServerChatClient.ChatMessage.User>()
+            .single()
+        assertEquals(listOf(replayUri), initialUserMessage.imageDataUris)
+        bridge.commitTurn(
+            userMessage = initialUser,
+            assistantContent = "I will check the label.",
+            toolCalls = listOf(
+                LocalServerChatClient.ToolCall(
+                    id = "call_image_detail",
+                    name = "web_search",
+                    arguments = "{\"query\":\"image label\"}",
+                )
+            ),
+        )
+
+        val prepared = bridge.buildToolResultTurnRequest(
+            modelId = "qwen4-vl",
+            toolResults = listOf(
+                ServerFirstChatBridge.ToolResultEntry(
+                    callId = "call_image_detail",
+                    toolName = "web_search",
+                    argumentsJson = "{\"query\":\"image label\"}",
+                    content = "The label search found no useful result.",
+                )
+            ),
+            maxTokens = 256,
+            enableThinking = false,
+            temperature = 0.0f,
+            forceFinalSynthesis = true,
+        )
+        assertEquals(LocalServerChatClient.TOOL_CHOICE_NONE, prepared.request.toolChoice)
+        bridge.commitToolResultTurn(prepared, "The image contains a small red label.")
+        assertTrue(bridge.finalizeToolLoopTurn("The image contains a small red label."))
+
+        val nativeReplay = bridge.snapshotTurnsForNativeSync()
+        val userIndex = nativeReplay.roles.indexOfFirst { it == "user" }
+        assertTrue(userIndex >= 0)
+        assertEquals(1, nativeReplay.imageCounts[userIndex])
+        assertTrue(sourceBytes.contentEquals(nativeReplay.images.single()))
+
+        val (followUpRequest, _) = bridge.buildTurnRequest(
+            modelId = "qwen4-vl",
+            userText = "What previously unmentioned detail is printed on the label?",
+            maxTokens = 256,
+            enableThinking = false,
+            temperature = 0.0f,
+        )
+        val followUpUser = followUpRequest.messages.filterIsInstance<LocalServerChatClient.ChatMessage.User>()
+            .last()
+        assertEquals(
+            listOf(replayUri),
+            (followUpRequest.messages.filterIsInstance<LocalServerChatClient.ChatMessage.User>().first())
+                .imageDataUris,
+        )
+        assertEquals("What previously unmentioned detail is printed on the label?", followUpUser.text)
+    }
+
+    @Test
     fun streamChunkFormatterHandlesThinkingToolCallsAndImageToolRoundTrip() {
         val formatter = ServerFirstChatBridge.StreamChunkFormatter()
         assertEquals("<think>\nstep 1", formatter.onReasoningDelta("step 1"))

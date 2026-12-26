@@ -1963,11 +1963,36 @@ class LlamaEngine private constructor(
     internal fun prefersDirectRgbImagePrefill(): Boolean =
         !loadedModelIsMoe && !loadedDenseUsingEmbeddedServer
 
+    /**
+     * Legacy JNI prompt submission only accepts a new user turn. Agent tool
+     * follow-ups therefore require the Server-First request path, which can
+     * render role:"tool" and set tool_choice:"none" for final synthesis.
+     */
+    internal fun supportsStructuredAgentToolFollowUp(): Boolean {
+        return shouldUseServerFirstForCurrentTurn(serverFirstBridge.hasAnyImagesInConversation())
+    }
+
+    private fun shouldUseServerFirstForCurrentTurn(hasAnyImages: Boolean): Boolean =
+        ServerFirstChatBridge.shouldUseServerFirst(
+            flagEnabled = serverFirstChatEnabled,
+            isHexagonNpuMoe = loadedModelIsMoe && getLoadedBackend()?.isHexagonNpu == true,
+            loopbackPort = internalLoopbackPort,
+            internalToken = internalLoopbackToken,
+            hasBenchmarkRuntimeOverride = hasBenchmarkRuntimeOverride,
+            hasPendingOrHistoryImages = hasAnyImages,
+            visionLoadedOnServer = visionLoadedOnServer,
+            hasDeferredVisionOnServer = deferredVisionRegisteredOnServer,
+            hasPendingVideoPrefill = pendingNativeVideoPrefill,
+            denseServerFirstEnabled = denseServerFirstEnabled || loadedDenseUsingEmbeddedServer,
+            isDenseUsingEmbeddedServer = loadedDenseUsingEmbeddedServer,
+        )
+
     suspend fun prefillImage(
         imageData: ByteArray,
         rawRgbBytes: ByteArray? = null,
         rawRgbWidth: Int = 0,
         rawRgbHeight: Int = 0,
+        replayableImageData: ByteArray? = null,
     ) =
         withDualStackLlmLease(
             isTargetMoe = loadedModelIsMoe,
@@ -2018,6 +2043,11 @@ class LlamaEngine private constructor(
                 }
 
                 if (useDirectRgb) {
+                    val replayBytes = replayableImageData?.takeIf { it.isNotEmpty() }
+                        ?: imageData.takeIf { it.isNotEmpty() }
+                    if (replayBytes != null) {
+                        serverFirstBridge.addPendingImage(replayBytes)
+                    }
                     val result = prefillImageRgb(rawRgbBytes!!, rawRgbWidth, rawRgbHeight)
                     if (result != 0) {
                         serverFirstBridge.clearPendingImages()
@@ -2870,19 +2900,16 @@ class LlamaEngine private constructor(
         if (hasAnyImages) {
             syncVisionTokenLimitsIfNeeded()
         }
-        val useServerFirst = ServerFirstChatBridge.shouldUseServerFirst(
-            flagEnabled = serverFirstChatEnabled,
-            isHexagonNpuMoe = loadedModelIsMoe && getLoadedBackend()?.isHexagonNpu == true,
-            loopbackPort = internalLoopbackPort,
-            internalToken = internalLoopbackToken,
-            hasBenchmarkRuntimeOverride = hasBenchmarkRuntimeOverride,
-            hasPendingOrHistoryImages = hasAnyImages,
-            visionLoadedOnServer = visionLoadedOnServer,
-            hasDeferredVisionOnServer = deferredVisionRegisteredOnServer,
-            hasPendingVideoPrefill = pendingNativeVideoPrefill,
-            denseServerFirstEnabled = denseServerFirstEnabled || loadedDenseUsingEmbeddedServer,
-            isDenseUsingEmbeddedServer = loadedDenseUsingEmbeddedServer,
-        )
+        val useServerFirst = shouldUseServerFirstForCurrentTurn(hasAnyImages)
+        val usesEmbeddedServer = loadedModelIsMoe || loadedDenseUsingEmbeddedServer
+
+        if (submission is TurnSubmission.ToolResult && !useServerFirst) {
+            val backend = if (usesEmbeddedServer) "legacy MoE JNI" else "Dense JNI"
+            throw UnsupportedOperationException(
+                "Structured agent tool follow-up is unavailable on $backend. " +
+                    "The backend cannot render role:tool or enforce tool_choice=none."
+            )
+        }
 
         val reqSeq = requestDiagSeq.incrementAndGet()
         val reqStartNs = System.nanoTime()
@@ -3093,7 +3120,6 @@ class LlamaEngine private constructor(
         }
 
         // Legacy JNI path (non-NPU Vulkan/CPU, video, benchmark runtime.json, or fallback vision reload).
-        val usesEmbeddedServer = loadedModelIsMoe || loadedDenseUsingEmbeddedServer
         val jniExecPath = if (usesEmbeddedServer) ExecutionPath.LEGACY_MOE_JNI else ExecutionPath.DENSE_JNI
         val needsVisionReloadRestore = (hasAnyImages || pendingNativeVideoPrefill) && !visionLoadedOnServer
         val jniPrompt = when (submission) {
