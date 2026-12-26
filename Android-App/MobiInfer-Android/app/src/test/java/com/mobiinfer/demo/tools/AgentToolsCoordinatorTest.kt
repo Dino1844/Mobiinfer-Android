@@ -6,6 +6,7 @@ import com.mobiinfer.demo.ConversationStore
 import com.mobiinfer.demo.LocalServerChatClient
 import com.mobiinfer.demo.LocaleManager
 import com.mobiinfer.demo.ServerFirstChatBridge
+import com.mobiinfer.demo.imagegen.ImageTool
 import com.mobiinfer.demo.imagegen.SystemPrompts
 import com.sun.net.httpserver.HttpServer
 import kotlinx.coroutines.CancellationException
@@ -227,6 +228,60 @@ class AgentToolsCoordinatorTest {
         assertEquals(0, fetchCalled.get())
         assertEquals(0, searchCalled.get())
         assertEquals(0, followUpCalled.get())
+    }
+
+    @Test
+    fun unsupportedStructuredFollowUpOmitsWebAndMcpAdvertisementButKeepsImageTool() = runBlocking {
+        val server = StoredMcpServer(
+            id = "srv_notes",
+            name = "Notes",
+            url = "https://notes.example.com/mcp",
+            enabled = true,
+            allowLoopback = false,
+            allowWriteTools = false,
+        )
+        val prefs = FakeSharedPreferences()
+        AgentToolsPrefsStore.save(
+            prefs,
+            AgentToolsConfig(webSearchEnabled = true, mcpServers = listOf(server)),
+        )
+        val mcpManager = newMcpManagerWithTools(
+            serverConfig = server.toMcpServerConfig(),
+            toolsJson = """[{"name":"read_note","description":"Read a note","inputSchema":{"type":"object","properties":{}},"annotations":{"readOnlyHint":true}}]""",
+        )
+        val engine = AgentToolsEngine(
+            prefsProvider = { prefs },
+            mcpClientManager = mcpManager,
+            ioDispatcher = Dispatchers.Unconfined,
+        )
+
+        val mcpName = McpToolClassifier.namespaceToolName(server.slug(), "read_note")
+        val advertised = engine.composeToolSchemasJson(imageToolEnabled = false).orEmpty()
+        assertTrue(advertised.contains(WebSearchTool.TOOL_NAME))
+        assertTrue(advertised.contains(mcpName))
+
+        val hidden = engine.composeToolSchemasJson(
+            imageToolEnabled = false,
+            allowExternalAgentTools = false,
+        ).orEmpty()
+        assertFalse(hidden.contains(WebSearchTool.TOOL_NAME))
+        assertFalse(hidden.contains(mcpName))
+        assertEquals(
+            "base prompt",
+            engine.composeSystemPrompt(
+                baseSystemPrompt = "base prompt",
+                language = LocaleManager.AppLanguage.EN,
+                allowExternalAgentTools = false,
+            ),
+        )
+
+        val imageOnly = engine.composeToolSchemasJson(
+            imageToolEnabled = true,
+            allowExternalAgentTools = false,
+        ).orEmpty()
+        assertTrue(imageOnly.contains(ImageTool.NAME))
+        assertFalse(imageOnly.contains(WebSearchTool.TOOL_NAME))
+        assertFalse(imageOnly.contains(mcpName))
     }
 
     @Test

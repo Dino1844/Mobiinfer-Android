@@ -990,6 +990,15 @@ internal class ServerFirstChatBridge {
         }
 
         /**
+         * Failed turns are persisted only when they contain a visible answer and
+         * did not fail because the context window was exhausted. The visible
+         * bubble is authoritative because the raw response may contain a tool
+         * call or hidden thinking that the UI and bridge already removed.
+         */
+        fun shouldExcludeUserFromFailedTurn(visibleReply: String, error: Throwable): Boolean =
+            AssistantReply.parse(visibleReply).answer.isBlank() || isContextOverflowError(error)
+
+        /**
          * Extracts `n_prompt_tokens` and `n_ctx` from a server context-overflow error
          * payload when present, or `null` if [error] is not a context-overflow error.
          */

@@ -123,7 +123,8 @@ class AgentToolsEngine(
      * Secret-free fingerprint of active agent tools + currently registered MCP
      * tools. Returns `""` when all tools are OFF.
      */
-    fun promptFingerprint(): String {
+    fun promptFingerprint(allowExternalAgentTools: Boolean = true): String {
+        if (!allowExternalAgentTools) return ""
         val cfg = activeConfig()
         if (!cfg.hasAnyEnabledTool) return ""
         val registeredNames = activeMcpTools(cfg).map { it.namespacedName }
@@ -146,9 +147,12 @@ class AgentToolsEngine(
             .map { it.descriptor }
     }
 
-    fun composeToolSchemasJson(imageToolEnabled: Boolean): String? {
+    fun composeToolSchemasJson(
+        imageToolEnabled: Boolean,
+        allowExternalAgentTools: Boolean = true,
+    ): String? {
         val cfg = activeConfig()
-        if (!cfg.hasAnyEnabledTool) {
+        if (!allowExternalAgentTools || !cfg.hasAnyEnabledTool) {
             return AgentToolsProtocol.composeToolSchemasJson(
                 imageToolEnabled = imageToolEnabled,
                 webFetchEnabled = false,
@@ -167,9 +171,10 @@ class AgentToolsEngine(
     fun composeSystemPrompt(
         baseSystemPrompt: String,
         language: LocaleManager.AppLanguage,
+        allowExternalAgentTools: Boolean = true,
     ): String {
         val cfg = activeConfig()
-        if (!cfg.hasAnyEnabledTool) return baseSystemPrompt
+        if (!allowExternalAgentTools || !cfg.hasAnyEnabledTool) return baseSystemPrompt
         return AgentToolsProtocol.composeSystemPrompt(
             basePrompt = baseSystemPrompt,
             language = language,
@@ -454,15 +459,19 @@ internal class AgentToolsCoordinator(
 
     fun isAnyToolEnabled(): Boolean = engine.isAnyToolEnabled()
 
-    fun promptFingerprint(): String = engine.promptFingerprint()
+    fun promptFingerprint(allowExternalAgentTools: Boolean = true): String =
+        engine.promptFingerprint(allowExternalAgentTools)
 
-    fun composeToolSchemasJson(imageToolEnabled: Boolean): String? =
-        engine.composeToolSchemasJson(imageToolEnabled)
+    fun composeToolSchemasJson(
+        imageToolEnabled: Boolean,
+        allowExternalAgentTools: Boolean = true,
+    ): String? = engine.composeToolSchemasJson(imageToolEnabled, allowExternalAgentTools)
 
     fun composeSystemPrompt(
         baseSystemPrompt: String,
         language: LocaleManager.AppLanguage,
-    ): String = engine.composeSystemPrompt(baseSystemPrompt, language)
+        allowExternalAgentTools: Boolean = true,
+    ): String = engine.composeSystemPrompt(baseSystemPrompt, language, allowExternalAgentTools)
 
     suspend fun syncAndDiscoverEnabledMcpServers() {
         engine.syncAndDiscoverEnabledMcpServers()

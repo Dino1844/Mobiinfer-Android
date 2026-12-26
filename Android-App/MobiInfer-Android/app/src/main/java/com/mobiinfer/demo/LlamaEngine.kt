@@ -3189,7 +3189,6 @@ class LlamaEngine private constructor(
                         if (imgRc != 0) {
                             throw IllegalStateException("Failed to replay pending image after history sync (code: $imgRc)")
                         }
-                        }
                     }
                 }
                 pendingNativeImages.clear()

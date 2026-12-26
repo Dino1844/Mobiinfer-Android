@@ -1,6 +1,7 @@
 package com.mobiinfer.demo
 
 import com.mobiinfer.demo.imagegen.ImageTool
+import com.mobiinfer.demo.tools.AgentToolsProtocol
 import com.sun.net.httpserver.HttpServer
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
@@ -1034,6 +1035,40 @@ class ServerFirstChatBridgeTest {
         val ex500InitCtx = LocalServerChatClient.LocalServerHttpException(500, "failed to initialize context size")
         assertFalse(ServerFirstChatBridge.isContextOverflowError(ex500InitCtx))
         assertFalse(ServerFirstChatBridge.isRecoverableClientError(ex500InitCtx))
+    }
+
+    @Test
+    fun failedTurnHistoryUsesVisibleBubbleForAllPersistenceBoundaries() {
+        val genericFailure = IllegalStateException("native generation failed")
+        assertFalse(
+            ServerFirstChatBridge.shouldExcludeUserFromFailedTurn(
+                visibleReply = "A partial visible answer",
+                error = genericFailure,
+            )
+        )
+        assertTrue(
+            ServerFirstChatBridge.shouldExcludeUserFromFailedTurn(
+                visibleReply = "<think>internal thought</think>",
+                error = genericFailure,
+            )
+        )
+        assertTrue(
+            ServerFirstChatBridge.shouldExcludeUserFromFailedTurn(
+                visibleReply = "A partial visible answer",
+                error = IllegalStateException("context size has been exceeded"),
+            )
+        )
+
+        val pureToolCall = AgentToolsProtocol.stripToolCalls(
+            """<tool_call>{"name":"web_search","arguments":{"query":"hidden"}}</tool_call>"""
+        )
+        assertTrue(pureToolCall.isBlank())
+        assertTrue(
+            ServerFirstChatBridge.shouldExcludeUserFromFailedTurn(
+                visibleReply = pureToolCall,
+                error = genericFailure,
+            )
+        )
     }
 
     @Test
