@@ -2510,7 +2510,6 @@ class LlamaEngine private constructor(
                     lifecycle = lifecycleDelta,
                     serverDiag = completedRef.get()?.diagnostics,
                 )
-                )
                 val partialReply = formatter.accumulatedContent()
                 if (shouldCommitCancelledNativeTurn(partialReply)) {
                     serverFirstBridge.commitTurn(userMessage = userMessage, assistantContent = partialReply)
@@ -2695,7 +2694,6 @@ class LlamaEngine private constructor(
                 kvSnapshotEnabledFallback = kvSnapEnabledPref,
                 lifecycle = lifecycleDelta,
                 serverDiag = if (enteredNativePrompt) readNativeDiagnosticsSafe() else null,
-            )
             )
             val visibleReply = jniReplyBuf.toString()
             if (shouldCommitCancelledNativeTurn(visibleReply)) {
@@ -2885,9 +2883,8 @@ class LlamaEngine private constructor(
 
     /** True while the user-facing Local API or its foreground service is active. */
     val isExternalLocalApiActive: Boolean
-        get() = localApiUserExposed ||
-            _localApiPort.value > 0 ||
-            _localApiRunningInfo.value.isRunning ||
+        get() = localApiCoordinator.isUserExposed ||
+            localApiCoordinator.localApiRunningInfoFlow.value.isRunning ||
             LocalApiForegroundService.isForegroundActive
 
     /** Schedules Local API teardown without blocking an OS callback thread. */
