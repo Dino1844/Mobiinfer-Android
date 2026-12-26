@@ -204,6 +204,29 @@ class LlamaEngine private constructor(
             return true
         }
 
+        /**
+         * Dispatches a live native runtime toggle (e.g. thinking mode) onto the
+         * single-threaded engine [scope] instead of calling JNI synchronously on
+         * the UI thread, and skips native calls when [isNativeReady] is `false`
+         * (unloaded, timed out, or destroyed).
+         */
+        internal fun dispatchNativeRuntimeToggle(
+            scope: CoroutineScope,
+            isNativeReady: () -> Boolean,
+            applyNative: () -> Unit,
+        ): Boolean {
+            if (!isNativeReady()) return false
+            scope.launch {
+                if (isNativeReady()) {
+                    applyNative()
+                }
+            }
+            return true
+        }
+
+        internal fun shouldCommitCancelledNativeTurn(prefillCompleted: Boolean): Boolean =
+            prefillCompleted
+
         @Volatile
         private var activeBackendDescription: String = ""
 
@@ -1020,27 +1043,27 @@ class LlamaEngine private constructor(
     private external fun nativeGetKvSnapshotStats(): LongArray
     private external fun nativeClearKvSnapshots(): Boolean
 
-    fun setKvSnapshotEnabledLive(enabled: Boolean) {
+    suspend fun setKvSnapshotEnabledLive(enabled: Boolean) {
         RuntimeLogBuffer.log("kv-snapshot", "Enabled=$enabled")
-        if (!nativeLoaded) return
-        try {
-            nativeConfigureKvSnapshots(
-                kvSnapshotDir(context).absolutePath,
-                enabled,
-                ModelPrefsStore.DEFAULT_KV_SNAPSHOT_MAX_BYTES
-            )
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Throwable) {
-            Log.w(TAG, "Failed to update live KV snapshot toggle", e)
+        withContext(llamaDispatcher) {
+            if (!nativeLoaded || _nativeCallTimedOut || destroyed.get()) return@withContext
+            runCatchingNonCancellation {
+                nativeConfigureKvSnapshots(
+                    kvSnapshotDir(context).absolutePath,
+                    enabled,
+                    ModelPrefsStore.DEFAULT_KV_SNAPSHOT_MAX_BYTES
+                )
+            }.onFailure { e ->
+                Log.w(TAG, "Failed to update live KV snapshot toggle", e)
+            }
         }
     }
 
-    fun readKvSnapshotStats(): ModelPrefsStore.KvSnapshotStats {
-        if (nativeLoaded) {
-            val raw = runCatching { nativeGetKvSnapshotStats() }.getOrNull()
+    suspend fun readKvSnapshotStats(): ModelPrefsStore.KvSnapshotStats = withContext(llamaDispatcher) {
+        if (nativeLoaded && !_nativeCallTimedOut && !destroyed.get()) {
+            val raw = runCatchingNonCancellation { nativeGetKvSnapshotStats() }.getOrNull()
             if (raw != null && raw.size >= 4) {
-                return ModelPrefsStore.KvSnapshotStats(
+                return@withContext ModelPrefsStore.KvSnapshotStats(
                     totalBytes = raw[0].coerceAtLeast(0L),
                     maxBytes = raw[1].coerceAtLeast(1L),
                     entryCount = raw[2].coerceAtLeast(0L).toInt(),
@@ -1048,7 +1071,7 @@ class LlamaEngine private constructor(
                 )
             }
         }
-        return ModelPrefsStore.KvSnapshotStats(
+        ModelPrefsStore.KvSnapshotStats(
             totalBytes = 0L,
             maxBytes = ModelPrefsStore.DEFAULT_KV_SNAPSHOT_MAX_BYTES,
             entryCount = 0,
@@ -1056,18 +1079,18 @@ class LlamaEngine private constructor(
         )
     }
 
-    fun clearKvSnapshots(): Boolean {
-        if (nativeLoaded) {
-            val cleared = runCatching { nativeClearKvSnapshots() }.getOrDefault(false)
+    suspend fun clearKvSnapshots(): Boolean = withContext(llamaDispatcher) {
+        if (nativeLoaded && !_nativeCallTimedOut && !destroyed.get()) {
+            val cleared = runCatchingNonCancellation { nativeClearKvSnapshots() }.getOrDefault(false)
             if (cleared) {
                 RuntimeLogBuffer.log("kv-snapshot", "Cleared snapshots (native)")
-                return true
+                return@withContext true
             }
         }
         val dir = File(context.filesDir, "kv_snapshots")
         val sysDir = File(context.cacheDir, "kvsnap")
-        if (!dir.exists() && !sysDir.exists()) return true
-        return runCatching {
+        if (!dir.exists() && !sysDir.exists()) return@withContext true
+        runCatchingNonCancellation {
             if (dir.exists()) {
                 dir.listFiles()?.forEach { child ->
                     if (child.isFile && (child.name == "index.bin" || child.name.endsWith(".bin") || child.name.endsWith(".tmp"))) {
@@ -1571,15 +1594,17 @@ class LlamaEngine private constructor(
 
     fun setEnableThinking(enable: Boolean) {
         setEnableThinkingPref(context, enable)
-        if (nativeLoaded) {
-            setEnableThinkingNative(enable)
-        }
+        dispatchNativeRuntimeToggle(
+            scope = llamaScope,
+            isNativeReady = { nativeLoaded && !_nativeCallTimedOut && !destroyed.get() },
+            applyNative = { setEnableThinkingNative(enable) },
+        )
         Log.i(TAG, "enable_thinking=$enable")
     }
 
     internal fun applySamplingTemperatureLive(temp: Float) {
         val sanitized = SamplingTemperature.sanitize(temp)
-        if (nativeLoaded) {
+        if (nativeLoaded && !_nativeCallTimedOut && !destroyed.get()) {
             setSamplingTemperatureNative(sanitized)
         }
         Log.i(TAG, "sampling_temperature=$sanitized")
@@ -2945,6 +2970,7 @@ class LlamaEngine private constructor(
         val jniReplyBuf = StringBuilder()
         var jniFirstTokenNs = 0L
         var enteredNativePrompt = false
+        var prefillCompleted = false
         try {
             pressureController.onInferenceStarted()
             adpfHint.beginInference()
@@ -2967,12 +2993,21 @@ class LlamaEngine private constructor(
             pendingNativeImages.clear()
             pendingNativeVideoPrefill = false
 
+            if (_cancelGeneration) {
+                throw CancellationException("Generation cancelled")
+            }
             enteredNativePrompt = true
-            processUserPrompt(message, effectivePredictLength).let { result ->
-                if (result != 0) {
-                    Log.e(TAG, "Failed to process user prompt: $result")
-                    throw IllegalStateException("Failed to process user prompt (code: $result)")
-                }
+            val promptResult = processUserPrompt(message, effectivePredictLength)
+            if (promptResult == 0) {
+                prefillCompleted = true
+            }
+            if (promptResult == 3 || _cancelGeneration) {
+                Log.i(TAG, "User prompt prefill aborted per cancellation (code=$promptResult).")
+                throw CancellationException("Generation cancelled")
+            }
+            if (promptResult != 0) {
+                Log.e(TAG, "Failed to process user prompt: $promptResult")
+                throw IllegalStateException("Failed to process user prompt (code: $promptResult)")
             }
 
             Log.i(TAG, "User prompt processed. Generating assistant prompt...")
@@ -3035,6 +3070,11 @@ class LlamaEngine private constructor(
         } catch (e: CancellationException) {
             Log.i(TAG, "Assistant generation's flow collection cancelled.")
             nativeCancelGeneration()
+            if (enteredNativePrompt) {
+                // Run stateful native cancel cleanup (MoeRuntime::cancel / dense
+                // sampler reset) strictly on llamaDispatcher via generateNextToken().
+                runCatchingNonCancellation { generateNextToken() }
+            }
             val jniTotalMs = (System.nanoTime() - reqStartNs) / 1_000_000.0
             val jniClientTtftMs = if (jniFirstTokenNs > 0L) (jniFirstTokenNs - reqStartNs) / 1_000_000.0 else null
             recordRequestDiagnostics(
@@ -3052,8 +3092,10 @@ class LlamaEngine private constructor(
                     lifecycle = lifecycleDelta,
                 )
             )
-            serverFirstBridge.commitTurn(jniUserMessage, jniReplyBuf.toString())
-            nativeHistorySyncedWithBridge = true
+            if (shouldCommitCancelledNativeTurn(prefillCompleted)) {
+                serverFirstBridge.commitTurn(jniUserMessage, jniReplyBuf.toString())
+                nativeHistorySyncedWithBridge = true
+            }
             _state.value = LlamaState.ModelReady
             if (needsVisionReloadRestore && usesEmbeddedServer) {
                 visionLoadedOnServer = true
@@ -3084,6 +3126,9 @@ class LlamaEngine private constructor(
             )
             try {
                 nativeCancelGeneration()
+                if (enteredNativePrompt) {
+                    generateNextToken()
+                }
             } catch (_: Throwable) {
             }
             _state.value = LlamaState.Error(e)
@@ -3099,6 +3144,14 @@ class LlamaEngine private constructor(
     fun cancelGeneration() {
         _cancelGeneration = true
         activeServerStreamJob.get()?.cancel()
+        if (nativeLoaded && !_nativeCallTimedOut && !destroyed.get()) {
+            try {
+                nativeCancelGeneration()
+            } catch (e: Throwable) {
+                if (e is CancellationException) throw e
+                Log.w(TAG, "nativeCancelGeneration() failed during cancelGeneration()", e)
+            }
+        }
     }
 
     /** True while a model is resident in memory (loading/generating excluded). */
@@ -3438,11 +3491,22 @@ class LlamaEngine private constructor(
     }
 
     /**
+     * True while the user-facing external Local API (`:8080` / custom port)
+     * or its foreground keep-alive service is active. Silent internal loopback
+     * listeners return `false`.
+     */
+    val isExternalLocalApiActive: Boolean
+        get() = localApiUserExposed ||
+            _localApiPort.value > 0 ||
+            _localApiRunningInfo.value.isRunning ||
+            LocalApiForegroundService.isForegroundActive
+
+    /**
      * Non-blocking snapshot of active loopback/exposed local API TCP ports so
      * outbound SSRF guards can block MobiInfer from calling its own servers.
      */
     fun activeLocalServerPorts(): Set<Int> {
-        val ports = LinkedHashSet<Int>(2)
+        val ports = LinkedHashSet<Int>(3)
         val internalPort = internalLoopbackPort
         if (internalPort in LocalServerChatClient.MIN_PORT..LocalServerChatClient.MAX_PORT) {
             ports.add(internalPort)
@@ -3451,7 +3515,27 @@ class LlamaEngine private constructor(
         if (exposedPort in LocalServerChatClient.MIN_PORT..LocalServerChatClient.MAX_PORT) {
             ports.add(exposedPort)
         }
+        val runningInfoPort = _localApiRunningInfo.value.port
+        if (runningInfoPort in LocalServerChatClient.MIN_PORT..LocalServerChatClient.MAX_PORT) {
+            ports.add(runningInfoPort)
+        }
         return ports
+    }
+
+    /**
+     * Non-blocking fire-and-forget stop routed onto [llamaScope] (never an
+     * orphan `CoroutineScope`) for OS callbacks such as
+     * [LocalApiForegroundService.onTimeout].
+     */
+    fun stopLocalApiAsync() {
+        if (destroyed.get()) return
+        llamaScope.launch(NonCancellable) {
+            runCatchingNonCancellation {
+                stopLocalApi()
+            }.onFailure { e ->
+                Log.w(TAG, "Async stopLocalApi() failed: ${e.message}")
+            }
+        }
     }
 
     suspend fun localApiPort(): Int = withContext(llamaDispatcher) {
@@ -3615,7 +3699,7 @@ class LlamaEngine private constructor(
         }
     }
 
-    fun resetToInitialized() {
+    suspend fun resetToInitialized() = withContext(NonCancellable + llamaDispatcher) {
         detachPressureOwner()
         loadedModelId = null
         loadedBackend = null

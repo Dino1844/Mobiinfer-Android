@@ -498,6 +498,8 @@ class ModelManagerActivity : AppCompatActivity() {
                             "${packageName}.fileprovider",
                             target
                         )
+                    } catch (e: CancellationException) {
+                        throw e
                     } catch (e: Exception) {
                         Log.w(TAG, "Failed to stage diagnostic report file", e)
                         null
@@ -536,7 +538,7 @@ class ModelManagerActivity : AppCompatActivity() {
         }
     }
 
-    private fun collectDiagnosticSnapshot(
+    private suspend fun collectDiagnosticSnapshot(
         generatedAt: String,
         localApiRunning: Boolean
     ): DiagnosticReportBuilder.DiagnosticSnapshot {
@@ -1394,7 +1396,8 @@ class ModelManagerActivity : AppCompatActivity() {
             lifecycleScope.launch {
                 val (stats, shouldPrompt) = try {
                     withContext(Dispatchers.IO) {
-                        resolveFreshKvSnapshotClearDecision { engine.readKvSnapshotStats() }
+                        val freshStats = engine.readKvSnapshotStats()
+                        resolveFreshKvSnapshotClearDecision { freshStats }
                     }
                 } finally {
                     if (!isDestroyed && !isFinishing) {
@@ -1822,8 +1825,7 @@ class ModelManagerActivity : AppCompatActivity() {
         // Validate the whole edit. A length filter can silently pin a truncated paste.
         seed.filters = arrayOf(android.text.InputFilter { source, start, end, dest, from, to ->
             val value = dest.toString().replaceRange(from, to, source.subSequence(start, end))
-            if (value.isEmpty() || (value.length <= 10 && value.all { it in '0'..'9' } &&
-                    value.toLong() <= LlamaEngine.IMAGE_SEED_MAX)) {
+            if (ModelPrefsStore.isValidImageSeedInput(value)) {
                 null
             } else {
                 dest.subSequence(from, to)
