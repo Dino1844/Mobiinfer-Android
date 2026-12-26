@@ -220,6 +220,7 @@ static int detect_htp_sessions(std::string & soc_out) {
 static std::mutex  g_last_error_mutex;
 static std::string g_last_error;
 static std::string g_last_log_error;
+static std::string g_last_backend_log_error;
 static std::string g_soc_model;
 
 static int query_hexagon_arch();
@@ -228,6 +229,7 @@ static void clear_last_error() {
     std::lock_guard<std::mutex> lock(g_last_error_mutex);
     g_last_error.clear();
     g_last_log_error.clear();
+    g_last_backend_log_error.clear();
 }
 
 static void set_last_error(const std::string & msg) {
@@ -237,14 +239,17 @@ static void set_last_error(const std::string & msg) {
 
 static std::string format_last_error() {
     std::string primary;
+    std::string backend_err;
     std::string log_err;
     std::string soc;
     {
         std::lock_guard<std::mutex> lock(g_last_error_mutex);
-        primary = g_last_error;
-        log_err = g_last_log_error;
-        soc     = g_soc_model;
+        primary     = g_last_error;
+        backend_err = g_last_backend_log_error;
+        log_err     = g_last_log_error;
+        soc         = g_soc_model;
     }
+    const std::string & effective_log = !backend_err.empty() ? backend_err : log_err;
     const int arch = query_hexagon_arch();
     std::ostringstream oss;
     oss << "[soc=" << (soc.empty() ? "unknown" : soc)
@@ -252,11 +257,11 @@ static std::string format_last_error() {
         << ", htp=" << g_htp_sessions << "] ";
     if (!primary.empty()) {
         oss << primary;
-        if (!log_err.empty() && primary.find(log_err) == std::string::npos) {
-            oss << " | " << log_err;
+        if (!effective_log.empty() && primary.find(effective_log) == std::string::npos) {
+            oss << " | " << effective_log;
         }
-    } else if (!log_err.empty()) {
-        oss << log_err;
+    } else if (!effective_log.empty()) {
+        oss << effective_log;
     } else {
         return {};
     }
@@ -838,7 +843,13 @@ static void llama_jni_log_callback(enum ggml_log_level level, const char * text,
         }
         if (!line.empty()) {
             jni_utf8::truncate_utf8(line, 256);
+            const bool is_backend_root =
+                line.find("ggml_vulkan:") != std::string::npos ||
+                line.find("ggml-hex:") != std::string::npos;
             std::lock_guard<std::mutex> lock(g_last_error_mutex);
+            if (is_backend_root && g_last_backend_log_error.empty()) {
+                g_last_backend_log_error = line;
+            }
             g_last_log_error = std::move(line);
         }
     }
@@ -979,7 +990,7 @@ Java_com_mobiinfer_demo_LlamaEngine_init(JNIEnv *env, jobject /*unused*/, jstrin
         using mobiinfer::android_bridge_prop_to_env;
         using mobiinfer::android_set_or_unset_env;
         const std::string app_files_dir = mobiinfer::pressure_controller().get_files_dir();
-        const char * kAppFilesDir = app_files_dir.c_str();
+        const char * kAppFilesDir = app_files_dir.empty() ? nullptr : app_files_dir.c_str();
         mobiinfer::android_bridge_props_to_env(mobiinfer::kJniInitDirectPropBridges);
         const auto q4_target_sync = android_bridge_prop_to_env("debug.mobiinfer.q4_target_sync_scope", "LLAMA_Q4_TARGET_SYNC_SCOPE");
         const bool q4_target_sync_on =
@@ -998,7 +1009,9 @@ Java_com_mobiinfer_demo_LlamaEngine_init(JNIEnv *env, jobject /*unused*/, jstrin
         if (!q4_dsp_profile_prop.empty()) {
             android_set_or_unset_env("GGML_HEXAGON_PROFILE", true, q4_dsp_profile_prop.c_str());
         }
-        const std::string q4_ops_path = app_files_dir + "/q4-ops.tsv";
+        const std::string q4_ops_path = app_files_dir.empty()
+            ? std::string()
+            : app_files_dir + "/q4-ops.tsv";
         android_set_or_unset_env("LLAMA_Q4_DSP_PROFILE_PATH", q4_dsp_profile_prop == "1",
                                  q4_ops_path.c_str());
         const std::string q4_probe       = android_bridge_prop_to_env("debug.mobiinfer.q4_probe",       "LLAMA_Q4_PROBE");
@@ -2566,6 +2579,7 @@ static int decode_tokens_in_batches(
 }
 
 static int apply_system_prompt(JNIEnv *env, jstring jsystem_prompt, bool keep_state) {
+    clear_last_error();
     if (g_moe_runtime) {
         ScopedJniUtfChars text(env, jsystem_prompt);
         if (!text) {
@@ -2909,6 +2923,7 @@ Java_com_mobiinfer_demo_LlamaEngine_prefillImage(
     return jni_guard::jni_catch_all_or_throw(
         env,
         [&]() -> jint {
+            clear_last_error();
             if (!env || !jimage_data) {
                 LOGe("prefillImage: null env or image byte array");
                 return 2;
@@ -3111,6 +3126,7 @@ Java_com_mobiinfer_demo_LlamaEngine_processUserPrompt(
         jint n_predict
 ) {
 try {
+    clear_last_error();
     g_context_truncated = false;
     reset_dense_diagnostics();
     if (g_moe_runtime) {
@@ -3906,14 +3922,26 @@ Java_com_mobiinfer_demo_LlamaEngine_nativeSetCacheDir(
                 auto & ctrl = mobiinfer::pressure_controller();
                 const std::string cache_path = dir.str();
                 ctrl.set_cache_dir(cache_path);
-                const std::filesystem::path parent = std::filesystem::path(cache_path).parent_path();
-                if (!parent.empty()) {
-                    ctrl.set_files_dir_if_unset((parent / "files").string());
-                }
                 LOGi("kv-offload: app cache dir registered: %s", dir.c_str());
             }
         },
         [](const char * msg) { LOGe("nativeSetCacheDir threw: %s", msg); });
+}
+
+extern "C"
+JNIEXPORT void JNICALL
+Java_com_mobiinfer_demo_LlamaEngineKt_nativeSetFilesDir(
+        JNIEnv * env, jclass /*unused*/, jstring files_dir) {
+    jni_guard::jni_catch_all_void(
+        [&]() {
+            if (!files_dir) return;
+            ScopedJniUtfChars dir(env, files_dir);
+            if (dir && dir.c_str()[0] != '\0') {
+                mobiinfer::pressure_controller().set_files_dir(dir.str());
+                LOGi("app files dir registered from Context.filesDir: %s", dir.c_str());
+            }
+        },
+        [](const char * msg) { LOGe("nativeSetFilesDir threw: %s", msg); });
 }
 
 extern "C"
@@ -3930,12 +3958,6 @@ Java_com_mobiinfer_demo_LlamaEngine_nativeConfigureKvSnapshots(
                 ScopedJniUtfChars dir(env, jsnapshot_dir);
                 if (dir && dir.c_str()[0] != '\0') {
                     dir_str = dir.str();
-                }
-            }
-            if (!dir_str.empty()) {
-                const std::filesystem::path parent = std::filesystem::path(dir_str).parent_path();
-                if (!parent.empty()) {
-                    mobiinfer::pressure_controller().set_files_dir(parent.string());
                 }
             }
             const uint64_t clamped_max_bytes = (max_bytes > 0)

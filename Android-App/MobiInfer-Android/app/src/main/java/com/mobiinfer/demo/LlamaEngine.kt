@@ -46,6 +46,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
+private external fun nativeSetFilesDir(filesDir: String)
+
 sealed class LlamaState {
     object Uninitialized : LlamaState()
     object Initializing : LlamaState()
@@ -1124,6 +1126,8 @@ class LlamaEngine private constructor(
                 CpuFeatures.preloadBestGgmlCpu()
 
                 System.loadLibrary("mobiinfer")
+                runCatchingNonCancellation { nativeSetFilesDir(context.filesDir.absolutePath) }
+                    .onFailure { Log.w(TAG, "Failed to register native files dir", it) }
                 runCatchingNonCancellation { nativeSetCacheDir(context.cacheDir.absolutePath) }
                     .onFailure { Log.w(TAG, "Failed to register native cache dir", it) }
 
@@ -1917,7 +1921,7 @@ class LlamaEngine private constructor(
         }
         try {
             processSystemPromptKeepStateNative(prompt).let { result ->
-                if (result != 0) throw RuntimeException("Failed to apply system prompt: $result")
+                if (result != 0) throw RuntimeException("Failed to apply system prompt: $result${nativeErrorSuffix()}")
             }
             appliedSystemPrompt = prompt
             serverFirstBridge.setSystemPrompt(prompt)
@@ -1947,7 +1951,7 @@ class LlamaEngine private constructor(
             _state.value = LlamaState.ProcessingSystemPrompt
             if (prompt.isNotBlank()) processSystemPrompt(prompt).let { result ->
                 if (result != 0) {
-                    RuntimeException("Failed to process system prompt: $result").also {
+                    RuntimeException("Failed to process system prompt: $result${nativeErrorSuffix()}").also {
                         _state.value = LlamaState.Error(it)
                         throw it
                     }
@@ -2054,7 +2058,7 @@ class LlamaEngine private constructor(
                         pendingNativeImages.clear()
                         skippedNativePendingImages = false
                         _state.value = LlamaState.ModelReady
-                        throw RuntimeException("Failed to prefill RGB image (code: $result)")
+                        throw RuntimeException("Failed to prefill RGB image (code: $result)${nativeErrorSuffix()}")
                     }
                 } else {
                     serverFirstBridge.addPendingImage(imageData)
@@ -2070,7 +2074,7 @@ class LlamaEngine private constructor(
                             pendingNativeImages.clear()
                             skippedNativePendingImages = false
                             _state.value = LlamaState.ModelReady
-                            throw RuntimeException("Failed to prefill image (code: $result)")
+                            throw RuntimeException("Failed to prefill image (code: $result)${nativeErrorSuffix()}")
                         }
                     }
                 }
@@ -3185,6 +3189,7 @@ class LlamaEngine private constructor(
                         if (imgRc != 0) {
                             throw IllegalStateException("Failed to replay pending image after history sync (code: $imgRc)")
                         }
+                        }
                     }
                 }
                 pendingNativeImages.clear()
@@ -3195,8 +3200,9 @@ class LlamaEngine private constructor(
             enteredNativePrompt = true
             processUserPrompt(jniPrompt, effectivePredictLength).let { result ->
                 if (result != 0) {
-                    Log.e(TAG, "Failed to process prompt: $result")
-                    throw IllegalStateException("Failed to process prompt (code: $result)")
+                    val detail = nativeErrorSuffix()
+                    Log.e(TAG, "Failed to process user prompt: $result$detail")
+                    throw IllegalStateException("Failed to process user prompt (code: $result)$detail")
                 }
             }
 
